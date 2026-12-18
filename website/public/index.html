@@ -28,7 +28,7 @@
   <div class="page-shell">
     <header class="site-header">
       <a class="brand" href="/" aria-label="霜序官网首页"><span class="brand-icon"><svg><use href="#snow"/></svg></span><span class="brand-word">霜序<span>FROSTBOUND</span></span></a>
-      <nav aria-label="主导航"><a href="#versions">版本记录 <span class="nav-count" id="version-count">7</span></a><a class="source-link" href="https://github.com/TheLostRiver/reset-tool" target="_blank" rel="noopener">GitHub <svg><use href="#external"/></svg></a></nav>
+      <nav aria-label="主导航"><a href="#versions">版本记录 <span class="nav-count" id="version-count">8</span></a><a class="source-link" href="https://github.com/TheLostRiver/reset-tool" target="_blank" rel="noopener">GitHub <svg><use href="#external"/></svg></a></nav>
     </header>
 
     <main>
@@ -40,9 +40,9 @@
           <div class="platform-tags"><span>Windows x64</span><span>无需安装</span><span class="free-tag">完全免费</span></div>
 
           <div class="download-box">
-            <div class="download-meta"><span class="section-kicker">下载霜序</span><label class="version-select-label" for="release-select"><select id="release-select" aria-label="选择下载版本"><option value="v0.3.6" selected>v0.3.6 · 最新</option><option value="v0.3.5">v0.3.5</option><option value="v0.3.4">v0.3.4</option><option value="v0.3.3">v0.3.3</option><option value="v0.3.2">v0.3.2</option><option value="v0.3.1">v0.3.1</option><option value="v0.3.0">v0.3.0</option></select><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg></label></div>
+            <div class="download-meta"><span class="section-kicker">下载霜序</span><label class="version-select-label" for="release-select"><select id="release-select" aria-label="选择下载版本"><option value="v0.3.7" selected>v0.3.7 · 最新</option><option value="v0.3.6">v0.3.6</option><option value="v0.3.5">v0.3.5</option><option value="v0.3.4">v0.3.4</option><option value="v0.3.3">v0.3.3</option><option value="v0.3.2">v0.3.2</option><option value="v0.3.1">v0.3.1</option><option value="v0.3.0">v0.3.0</option></select><svg viewBox="0 0 12 12" aria-hidden="true"><path d="m3 4.5 3 3 3-3"/></svg></label></div>
             <div class="download-buttons"><a class="download-primary" id="download-exe" href="/download/latest?format=exe"><svg><use href="#download"/></svg><span>下载 Windows 版<small id="download-size">EXE · 74.4 MB</small></span><svg class="button-arrow"><use href="#arrow"/></svg></a><a class="download-zip" id="download-zip" href="/download/latest?format=zip" aria-label="下载 ZIP 压缩包">ZIP<svg><use href="#download"/></svg></a></div>
-            <div class="download-foot"><span id="release-date">2026.10.11 发布</span><a id="checksum-link" href="/download/latest?format=checksums">SHA-256 校验</a></div>
+            <div class="download-foot"><span id="release-date">2026.12.18 发布</span><a id="checksum-link" href="/download/latest?format=checksums">SHA-256 校验</a></div>
           </div>
         </div>
 
@@ -61,7 +61,13 @@
         <!-- releases:start -->
         <div class="release-list" id="release-list" aria-live="polite">
           <article class="release-card">
-            <div class="release-heading"><div class="release-number">v0.3.6 <span class="latest-label">最新</span></div><time datetime="2026-10-11T15:52:34Z">2026.10.11</time></div>
+            <div class="release-heading"><div class="release-number">v0.3.7 <span class="latest-label">最新</span></div><time datetime="2026-12-18T10:06:00Z">2026.12.18</time></div>
+            <h3>修复任务重启与受理出发流程导致怪物 AI 错乱的问题，快速重启全面改为执行游戏原生任务重置。</h3>
+            <ul><li>重构快速重启机制：不再跳过任务清理直接覆盖玩家动作、衣装、任务状态或场景管理器字段；改为触发游戏原生任务重置流程完成完整清理，仅在清理阶段临时屏蔽据点载入，清理结束后立即恢复入口并直接出发。</li><li>新增衣装载入空指针保护跳板与入口基线字节校验，避免跳过据点载入时穿着衣装发生异常，校验不通过或力尽时自动回退至稳定重启，所有临时补丁在操作结束与软件退出时自动恢复。</li><li>修复稳定与快速共用的受理与出发流程：移除出发阶段对场景管理器字段的写入及旧版界面标志位掩码改写，改为按标准对话框状态触发受理，并在受理时重置任务会话状态块，防止跨任务状态残留。</li><li>补充重置与受理前的游戏状态门禁：重置前校验任务界面就绪状态，受理前校验载入与界面切换状态、自动关闭据点残留任务提示，并在受理等待期间即时识别游戏拒接状态。</li><li>撤销此前仅针对「雪花沉睡」的快速转稳定临时规避，所有任务恢复一致的快速重启体验，日志继续保留只读状态指纹便于后续核对。</li></ul>
+            <div class="release-actions"><a href="/download/v0.3.7?format=exe">下载此版本 <svg aria-hidden="true"><use href="#download"/></svg></a><a href="https://github.com/TheLostRiver/reset-tool/releases/tag/v0.3.7" target="_blank" rel="noopener">完整说明 <svg aria-hidden="true"><use href="#external"/></svg></a></div>
+          </article>
+          <article class="release-card">
+            <div class="release-heading"><div class="release-number">v0.3.6</div><time datetime="2026-10-11T15:52:34Z">2026.10.11</time></div>
             <h3>加入「雪花沉睡」快速重启招式异常的排查措施，原因仍待确认。</h3>
             <ul><li>正在任务中进出「雪花沉睡」时，快速模式暂走完整返回据点再出发。该任务的重启会慢一些，其他任务保留快速模式。</li><li>特殊怪物阶段读取失败时采用稳定流程，避免把无法读取的状态当成普通阶段。</li><li>缩短淡入淡出前核对支持版本的原值；参数已被其他工具改动时跳过该参数。</li><li>日志增加应用版本、当前/目标任务、请求/实际模式、游戏阶段和淡入淡出加速选项，便于对照。</li><li>完整与精简界面更新快速模式说明；保留原有配置和快捷键。</li></ul>
             <div class="release-actions"><a href="/download/v0.3.6?format=exe">下载此版本 <svg aria-hidden="true"><use href="#download"/></svg></a><a href="https://github.com/TheLostRiver/reset-tool/releases/tag/v0.3.6" target="_blank" rel="noopener">完整说明 <svg aria-hidden="true"><use href="#external"/></svg></a></div>

@@ -1,6 +1,37 @@
 {
-  "latest": "v0.3.6",
+  "latest": "v0.3.7",
   "versions": [
+    {
+      "tag": "v0.3.7",
+      "name": "霜序 Frostbound v0.3.7",
+      "summary": "修复任务重启与受理出发流程导致怪物 AI 错乱的问题，快速重启全面改为执行游戏原生任务重置。",
+      "date": "2026-12-18T10:06:00Z",
+      "url": "https://github.com/TheLostRiver/reset-tool/releases/tag/v0.3.7",
+      "changes": [
+        "重构快速重启机制：不再跳过任务清理直接覆盖玩家动作、衣装、任务状态或场景管理器字段；改为触发游戏原生任务重置流程完成完整清理，仅在清理阶段临时屏蔽据点载入，清理结束后立即恢复入口并直接出发。",
+        "新增衣装载入空指针保护跳板与入口基线字节校验，避免跳过据点载入时穿着衣装发生异常，校验不通过或力尽时自动回退至稳定重启，所有临时补丁在操作结束与软件退出时自动恢复。",
+        "修复稳定与快速共用的受理与出发流程：移除出发阶段对场景管理器字段的写入及旧版界面标志位掩码改写，改为按标准对话框状态触发受理，并在受理时重置任务会话状态块，防止跨任务状态残留。",
+        "补充重置与受理前的游戏状态门禁：重置前校验任务界面就绪状态，受理前校验载入与界面切换状态、自动关闭据点残留任务提示，并在受理等待期间即时识别游戏拒接状态。",
+        "撤销此前仅针对「雪花沉睡」的快速转稳定临时规避，所有任务恢复一致的快速重启体验，日志继续保留只读状态指纹便于后续核对。"
+      ],
+      "downloads": {
+        "exe": {
+          "url": "https://github.com/TheLostRiver/reset-tool/releases/download/v0.3.7/Frostbound.exe",
+          "size": 74445521,
+          "digest": "sha256:2749c1956584fe773476a0f6b34f57f99efb68dede7cbce2a2b85b1c8c1e2dff"
+        },
+        "zip": {
+          "url": "https://github.com/TheLostRiver/reset-tool/releases/download/v0.3.7/Frostbound-v0.3.7-win-x64.zip",
+          "size": 69153435,
+          "digest": "sha256:fdc649f71f6fe3ed21df4a706309e643ff1cb3a83e7c1935a6b5448f04e15b0a"
+        },
+        "checksums": {
+          "url": "https://github.com/TheLostRiver/reset-tool/releases/download/v0.3.7/Frostbound-v0.3.7-SHA256.txt",
+          "size": 179,
+          "digest": "sha256:dee47e4e3b6ac0f590c845b88bc0c02e0723bb220a0b5575d3b2e769fda46328"
+        }
+      }
+    },
     {
       "tag": "v0.3.6",
       "name": "霜序 Frostbound v0.3.6",

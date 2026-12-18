@@ -16,8 +16,17 @@ public sealed partial class GameEngine : IDisposable
     // This profile is bound to the exact Windows x64 executable, including ASLR.
     public const string SupportedHash = "C2EBBBD2C49F216D484E31A5219BED419EB1E5E7D206D02CBA040A3AB79D90EA";
     public const string ProfileName = "Steam x64 · C2EBBBD2";
-    private const int QuestRoot = 0x500ED30, UiRoot = 0x51C4640, SaveRoot = 0x5013950;
+    private const int QuestRoot = 0x500ED30, UiRoot = 0x51C4640, SaveRoot = 0x5013950, QuestSessionRoot = 0x4F87C30;
     private const int PlayerRoot = 0x50EC7E8, LocalRoot = 0x50EC750, FoodRoot = 0x500ECA0, ManagerRoot = 0x5011F58;
+    private const int QuickResetParamOffset = 0x1B71596, MantleGuardOffset = 0x1195720;
+    private static readonly byte[] MantleGuardOriginal = [0x40, 0x53, 0x48, 0x83, 0xEC, 0x40];
+    private static readonly (int Offset, byte[] Original)[] BaseLoadCalls =
+    [
+        (0x1B612BF, [0xE8, 0xFC, 0xC0, 0xFB, 0xFF]),
+        (0x1B614EC, [0xE8, 0x7F, 0x55, 0x00, 0x00]),
+        (0x1B71825, [0xE8, 0xB6, 0xDA, 0xFF, 0xFF]),
+    ];
+    private static readonly byte[] Nop5 = [0x90, 0x90, 0x90, 0x90, 0x90];
     private const int ItemStride = 0x768;
     private const int ItemOrderOffset = 0x37FF8;
     private ProcessMemory? memory;
@@ -26,6 +35,9 @@ public sealed partial class GameEngine : IDisposable
     private readonly SemaphoreSlim operation = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private readonly List<(long Address, byte[] Original, byte[] Replacement)> temporaryChanges = [];
+    private readonly List<(long Address, byte[] Original, byte[] Replacement)> temporaryCodeChanges = [];
+    private long mantleGuardStub;
+    private byte[]? mantleGuardPatch;
     private byte[]? pendingFood;
     private ItemPresetSnapshot? pendingItems;
     private int operationSaveSlot = -1;
@@ -46,7 +58,11 @@ public sealed partial class GameEngine : IDisposable
         if (Busy) return;
         await operation.WaitAsync(lifetime.Token);
         try {
-            if (memory != null && !memory.IsAlive) { memory.Dispose(); memory = null; steamBase = 0; pendingFood = null; pendingItems = null; chatObject = 0; previousChat = ""; temporaryChanges.Clear(); }
+            if (memory != null && !memory.IsAlive) {
+                memory.Dispose(); memory = null; steamBase = 0; pendingFood = null; pendingItems = null;
+                chatObject = 0; previousChat = ""; temporaryChanges.Clear(); temporaryCodeChanges.Clear();
+                mantleGuardStub = 0; mantleGuardPatch = null;
+            }
             if (memory == null) {
                 Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out uint foregroundPid);
                 var processes = Process.GetProcessesByName("MonsterHunterWorld").OrderByDescending(p => {
@@ -127,6 +143,7 @@ public sealed partial class GameEngine : IDisposable
             if (mode == RestartMode.AcceptOnly && phase is not (1 or 13)) throw new InvalidOperationException("仅受理模式需要先回到据点或探索。 / Accept-only requires a base or expedition.");
             mode = RestartModeForQuest(questId, mode, fastFade);
             using var fade = fastFade ? ChangeFade() : null;
+            using var quickResetParam = phase is 2 or 4 or 5 ? ChangeQuickResetParam() : null;
             bool quick = mode == RestartMode.Quick && phase == 2;
             if (mode == RestartMode.Stable) {
                 if (phase is 2 or 4 or 5) {
@@ -136,11 +153,11 @@ public sealed partial class GameEngine : IDisposable
                         ReadState();
                         return Snapshot.QuestState is 1 or 13 && !Snapshot.Loading;
                     }, token, 60, "返回据点超时。 / Timed out returning to base.");
-                    await WaitAsync(() => M.Int32(M.Follow(G(LocalRoot), 0x108) + (Snapshot.QuestState == 13 ? 0x10F0 : 0x1138)) == 3,
+                    await WaitAsync(() => IsFieldReady(Snapshot.QuestState),
                         token, 20, "据点尚未准备好，请关闭菜单后重试。 / Base is not ready.");
                 }
             } else if (quick) {
-                ResetPlayerForQuickRestart();
+                await QuickResetCoreAsync(token);
             }
             await AcceptCoreAsync(questId, wingdrake, mode == RestartMode.AcceptOnly, token);
         });
@@ -148,10 +165,11 @@ public sealed partial class GameEngine : IDisposable
 
     public Task ResetAsync(bool fastFade) => ExecuteAsync("任务重置", async token => {
         EnsureReady(); using var fade = fastFade ? ChangeFade() : null;
+        using var quickResetParam = ChangeQuickResetParam();
         await ResetCoreAsync(token);
     });
 
-    private async Task ResetCoreAsync(CancellationToken token)
+    private async Task ResetCoreAsync(CancellationToken token, bool waitForTransition = true)
     {
         long quest = M.Pointer(G(QuestRoot));
         int phase = M.Int32(quest + 0x38);
@@ -165,6 +183,7 @@ public sealed partial class GameEngine : IDisposable
         }
         if (phase == 5) { M.Int32(quest + 0x38, 7); return; }
         if (phase != 2) throw new InvalidOperationException("没有正在进行的任务可以重置。 / No active quest to reset.");
+        if (M.Int32(quest + 0x54) < 2) throw new InvalidOperationException("当前任务界面尚未就绪，暂时无法重置。 / Quest UI is not ready to reset.");
         long window = M.Follow(G(UiRoot), 0x278, 0xA8);
         long callback = M.Pointer(window + 0x260);
         long player = M.Follow(G(PlayerRoot), 0x110);
@@ -192,61 +211,74 @@ public sealed partial class GameEngine : IDisposable
         batch.Byte(window + 0x2298, 0xC9);
         batch.Commit();
         Log("已请求按游戏流程重置任务。");
-        await WaitAsync(() => { ReadState(); return Snapshot.Loading || Snapshot.QuestState != 2; }, token, 12, "游戏没有响应任务重置。");
+        if (waitForTransition)
+            await WaitAsync(() => { ReadState(); return Snapshot.Loading || Snapshot.QuestState != 2; }, token, 12, "游戏没有响应任务重置。");
     }
 
-    private void ResetPlayerForQuickRestart()
+    private async Task QuickResetCoreAsync(CancellationToken token)
     {
-        long quest = M.Pointer(G(QuestRoot));
-        long player = M.Follow(G(PlayerRoot), 0x110);
-        long health = M.Pointer(player + 0x7670);
-        if (M.Float(health + 0x64) <= 0) throw new InvalidOperationException("力尽时请使用稳定重启。 / Use stable restart while fainted.");
-        long motion = M.Pointer(player + 0x7698), mantle = M.Pointer(player + 0x7D60);
-        long manager = M.Pointer(G(ManagerRoot));
-        Log($"状态指纹（快速重启写入前）：{RestartFingerprint()}");
-        var batch = new MemoryBatch(M);
-        batch.Int32(manager + 0x291C, 0);
-        batch.Int32(player + 0x62B0, 1); batch.Int32(player + 0x62C8, 0); batch.Int32(player + 0x62C4, 1);
-        batch.Int32(quest + 0x68, 0); batch.Int32(motion + 0xB4, 0); batch.Int32(motion + 0xE4, 0);
-        batch.Float(mantle + 0x5EC, 5f);
-        batch.Commit();
-        Log("快速重启已准备；特殊战斗阶段会自动使用稳定流程。");
+        Log($"状态指纹（快速重启重置前）：{RestartFingerprint()}");
+        using var baseLoadGuard = SuppressBaseLoad();
+        await ResetCoreAsync(token, waitForTransition: false);
+        Log("快速重启已触发游戏原生任务重置并跳过据点载入，等待清理完成…");
+        await WaitAsync(() => M.Int32(M.Pointer(G(QuestRoot)) + 0x38) == 7,
+            token, 15, "任务清理超时，已恢复据点载入入口。 / Quick reset teardown timed out.", 20);
+        await Task.Delay(20, token);
+        M.Int32(M.Pointer(G(QuestRoot)) + 0x38, 2);
+        // Restore the three base-load call sites immediately before accepting the next quest.
+        baseLoadGuard.Dispose();
+        Log("快速重启任务清理完成，已恢复据点载入入口。");
     }
 
-    // Read-only values of restart-flow writes whose game meaning is not verified. Comparing tool-started
-    // and normally started quests in the same session shows whether any of these writes persists.
+    // Read-only values of restart-flow fields for comparing tool-started and normal quest starts.
     private string RestartFingerprint()
     {
         string Value(Func<string> read) { try { return read(); } catch (IOException) { return "-"; } }
         string Int(Func<long> address) => Value(() => M.Int32(address()).ToString(CultureInfo.InvariantCulture));
         string Real(Func<long> address) => Value(() => M.Float(address()).ToString("0.###", CultureInfo.InvariantCulture));
+        string HexByte(Func<long> address) => Value(() => $"0x{M.Byte(address()):X2}");
         long Quest() => M.Pointer(G(QuestRoot));
-        long Player() => M.Follow(G(PlayerRoot), 0x110);
+        long Session() => M.Pointer(G(QuestSessionRoot));
+        long Depart() => M.Follow(G(UiRoot), 0x278, 0x3D0);
         return string.Join("，",
             $"任务 {Int(() => M.Pointer(M.Follow(G(UiRoot), 0x278) + 0x3C8) + 0x2938)}",
             $"阶段 {Int(() => Quest() + 0x38)}/{Int(() => Quest() + 0x58)}",
             $"M291C={Real(() => M.Pointer(G(ManagerRoot)) + 0x291C)}",
             $"Q17374={Int(() => Quest() + 0x17374)}", $"Q17378={Int(() => Quest() + 0x17378)}", $"Q68={Int(() => Quest() + 0x68)}",
-            $"P62B0={Int(() => Player() + 0x62B0)}", $"P62C4={Int(() => Player() + 0x62C4)}", $"P62C8={Int(() => Player() + 0x62C8)}",
-            $"动作B4={Int(() => M.Pointer(Player() + 0x7698) + 0xB4)}", $"动作E4={Int(() => M.Pointer(Player() + 0x7698) + 0xE4)}",
-            $"衣装5EC={Real(() => M.Pointer(Player() + 0x7D60) + 0x5EC)}");
+            $"D2298={HexByte(() => Depart() + 0x2298)}", $"D1D04={Int(() => Depart() + 0x1D04)}",
+            $"S_E0={Int(() => Session() + 0xE0)}", $"S_E8={Int(() => Session() + 0xE8)}",
+            $"S_F0={Int(() => Session() + 0xF0)}", $"S_F4={Int(() => Session() + 0xF4)}");
     }
 
-    private bool IsJudgment()
+    private bool IsFieldReady(int phase)
     {
-        long monster = M.Follow(G(0x50EC7F0), 0x108);
-        return M.Int32(monster + 0x122C0) == 0x57 && M.Int32(monster + 0x62B8) == 0xB5;
+        long local = M.Follow(G(LocalRoot), 0x108);
+        return phase switch {
+            1 => M.Int32(local + 0x1138) == 3,
+            13 => M.Int32(local + 0x10F0) == 3 || M.Int32(local + 0xFE0) == 1,
+            _ => true
+        };
     }
+
     private bool CanQuickRestart()
     {
-        try {
-            if (IsJudgment()) { Log("当前为特殊战斗阶段，使用稳定重启。 / Special battle phase; using stable restart."); return false; }
-        } catch (IOException) {
-            Log("无法确认怪物当前阶段，使用稳定重启。 / Monster phase unavailable; using stable restart.", "WARN");
+        long quest = M.Pointer(G(QuestRoot));
+        if (M.Int32(quest + 0x54) < 2) {
+            Log("当前任务界面尚未就绪，使用稳定重启。 / Quest UI not ready; using stable restart.");
             return false;
         }
         long player = M.Follow(G(PlayerRoot), 0x110);
-        if (M.Float(M.Pointer(player + 0x7670) + 0x64) <= 0) { Log("当前处于力尽状态，使用稳定重启。 / Hunter fainted; using stable restart."); return false; }
+        if (M.Float(M.Pointer(player + 0x7670) + 0x64) <= 0) {
+            Log("当前处于力尽状态，使用稳定重启。 / Hunter fainted; using stable restart.");
+            return false;
+        }
+        if (!EnsureMantleGuardInstalled()) return false;
+        foreach (var (offset, original) in BaseLoadCalls) {
+            if (!M.Read(G(offset), original.Length).SequenceEqual(original)) {
+                Log($"据点载入跳过入口 0x{offset:X} 与已适配基线不一致，改用稳定重启。 / Base-load call site mismatch; using stable restart.", "WARN");
+                return false;
+            }
+        }
         return true;
     }
 
@@ -261,8 +293,30 @@ public sealed partial class GameEngine : IDisposable
 
     private async Task AcceptCoreAsync(int questId, bool wingdrake, bool acceptOnly, CancellationToken token)
     {
+        await WaitAsync(() => M.Int32(M.Follow(G(UiRoot), 0x278, 0x20) + 0x1D04) == 0,
+            token, 10, "游戏仍在载入中，无法受理任务。 / Game is still loading.", 25);
         long ui = M.Follow(G(UiRoot), 0x278);
+        int uiState = M.Int32(M.Pointer(ui + 0x288) + 0x293C);
+        if (uiState is 3 or 8)
+            throw new InvalidOperationException("当前界面状态无法受理任务，请等待界面切换完成。 / Current UI state blocks quest acceptance.");
+        int phase = M.Int32(M.Pointer(G(QuestRoot)) + 0x38);
+        if (phase is 1 or 13) {
+            await WaitAsync(() => IsFieldReady(phase), token, 15,
+                "据点或探索尚未准备好，请关闭菜单后重试。 / Base or expedition is not ready.", 50);
+            if (phase == 1) {
+                await WaitAsync(() => {
+                    long banner = M.Follow(G(UiRoot), 0x278, 0x540);
+                    byte state = M.Byte(banner + 0x2298);
+                    if (state == 0xC9) { M.Byte(banner + 0x2298, 0xEA); return true; }
+                    return state == 0xCA;
+                }, token, 8, "据点任务界面尚未就绪，请关闭菜单后重试。 / Base quest banner is not ready.", 50);
+            }
+        }
+        ui = M.Follow(G(UiRoot), 0x278);
         long accept = M.Pointer(ui + 0x3C8), depart = M.Pointer(ui + 0x3D0);
+        long currentQuest = M.Pointer(G(QuestRoot));
+        long questSession = M.Pointer(G(QuestSessionRoot));
+        Log($"状态指纹（工具受理前）：{RestartFingerprint()}");
         var batch = new MemoryBatch(M);
         batch.Int32(accept + 0x292C, questId);
         batch.Int32(accept + 0x2938, questId);
@@ -271,28 +325,33 @@ public sealed partial class GameEngine : IDisposable
         batch.Pointer(depart + 0x2938, accept);
         batch.Int32(depart + 0x2940, -1);
         batch.Pointer(depart + 0x2968, depart + 0x2930);
-        var flags = M.Read(depart + 0x2298, 4);
-        flags[0] = (byte)((flags[0] & 0xF6) | 6); flags[3] = (byte)((flags[3] & 0x0F) | 0x80);
-        batch.Add(depart + 0x2298, flags); batch.Commit();
+        batch.Int32(currentQuest + 0x17374, 0);
+        batch.Int32(currentQuest + 0x17378, 0);
+        // Reset quest session parameters so stale state does not carry across quest departures.
+        batch.Int64(questSession + 0xE0, 0L);
+        batch.Int64(questSession + 0xE8, 1L);
+        batch.Int64(questSession + 0xF0, 0x0000000200000000L);
+        batch.Int64(questSession + 0xF8, 0L);
+        batch.Int64(questSession + 0x100, 0L);
+        // Trigger the departure UI through the standard dialog state transition.
+        batch.Int32(depart + 0x1D04, 2);
+        batch.Byte(depart + 0x2298, 0xC9);
+        batch.Commit();
         Log($"受理任务 {questId:D5}。");
         await WaitAsync(() => {
-            long currentUi = M.Follow(G(UiRoot), 0x278, 0x3B8);
-            return M.Int32(currentUi + 0x28F0) != 0;
-        }, token, 20, "任务受理超时，请确认该任务在当前存档中可用。 / Quest acceptance timed out.");
+            long currentUi = M.Follow(G(UiRoot), 0x278);
+            if (M.Int32(M.Pointer(currentUi + 0x3B8) + 0x28F0) != 0) return true;
+            if (M.Byte(M.Pointer(currentUi + 0x3D0) + 0x2298) == 0xEA)
+                throw new InvalidOperationException("游戏拒绝了任务受理，请确认该任务在当前存档中可用。 / Quest acceptance was rejected.");
+            return false;
+        }, token, 20, "任务受理超时，请确认该任务在当前存档中可用。 / Quest acceptance timed out.", 50);
         if (acceptOnly) { await VerifyPendingItemsAsync(token); Log("任务已受理，等待手动出发。"); return; }
-        depart = M.Follow(G(UiRoot), 0x278, 0x3D0);
         Log($"状态指纹（工具出发前）：{RestartFingerprint()}");
-        var readyFlags = M.Read(depart + 0x2298, 4);
-        readyFlags[0] = (byte)((readyFlags[0] & 0xFA) | 0x0A); readyFlags[3] &= 0x0F;
-        M.Write(depart + 0x2298, readyFlags);
-        M.Float(M.Pointer(G(ManagerRoot)) + 0x291C, 1f);
         long board = M.Follow(G(UiRoot), 0x278, 0x3B8);
         int mapId = M.Int32(M.Pointer(G(QuestRoot)) + 0x291B0);
         if (mapId is >= 101 and <= 109 && mapId is not (106 or 107)) M.Int32(board + 0x28F8, wingdrake ? 0 : 1);
         // The departure UI consumes this request on the game's own update thread.
         M.Int32(board + 0x28F0, 8);
-        long currentQuest = M.Pointer(G(QuestRoot));
-        M.Int32(currentQuest + 0x17374, 0); M.Int32(currentQuest + 0x17378, 0);
         // A quick restart begins in phase 2. That old state is not evidence of a completed departure.
         // Keep the food configuration pending until a new loading cycle has actually started and ended.
         await WaitAsync(() => M.Int32(M.Follow(G(UiRoot), 0x278, 0x20) + 0x1D04) != 0,
@@ -322,12 +381,13 @@ public sealed partial class GameEngine : IDisposable
             throw new InvalidOperationException("请先选择任务，或在游戏中正常受理一次任务。 / Select or accept a quest first.");
         if (departRequested) mode = RestartModeForQuest(targetQuest, mode, fastFade);
         using var fade = departRequested && fastFade ? ChangeFade() : null;
+        using var quickResetParam = departRequested && Snapshot.QuestState is 2 or 4 or 5 ? ChangeQuickResetParam() : null;
         if (departRequested && Snapshot.QuestState is 2 or 4 or 5) {
-            if (mode == RestartMode.Quick && Snapshot.QuestState == 2) ResetPlayerForQuickRestart();
+            if (mode == RestartMode.Quick && Snapshot.QuestState == 2) await QuickResetCoreAsync(token);
             else {
                 await ResetCoreAsync(token);
                 await WaitAsync(() => { ReadState(); return !Snapshot.Loading && Snapshot.QuestState is 1 or 13; }, token, 60, "返回据点超时。");
-                await WaitAsync(() => M.Int32(M.Follow(G(LocalRoot), 0x108) + (Snapshot.QuestState == 13 ? 0x10F0 : 0x1138)) == 3,
+                await WaitAsync(() => IsFieldReady(Snapshot.QuestState),
                     token, 20, "据点尚未准备好，请关闭菜单后重试。 / Base is not ready.");
             }
             // A return can restore inventory. Prepare this configuration after the return finishes.
@@ -525,6 +585,133 @@ public sealed partial class GameEngine : IDisposable
             } catch (IOException) { /* Objects can be replaced while a scene loads. */ }
         }
     }
+    private bool EnsureMantleGuardInstalled()
+    {
+        long target = G(MantleGuardOffset);
+        try {
+            if (mantleGuardStub != 0 && mantleGuardPatch != null) {
+                if (M.Read(target, MantleGuardOriginal.Length).SequenceEqual(mantleGuardPatch)) return true;
+                mantleGuardStub = 0; mantleGuardPatch = null;
+            }
+            byte[] current = M.Read(target, MantleGuardOriginal.Length);
+            if (!current.SequenceEqual(MantleGuardOriginal)) {
+                Log("衣装载入保护入口与已适配基线不一致，改用稳定重启。 / Mantle guard site mismatch; using stable restart.", "WARN");
+                return false;
+            }
+            long stub = M.AllocateNear(target, 0x1000);
+            try {
+                long resume = G(MantleGuardOffset + MantleGuardOriginal.Length);
+                long relBack = resume - (stub + 17);
+                long relToStub = stub - (target + 5);
+                if (relBack is < int.MinValue or > int.MaxValue || relToStub is < int.MinValue or > int.MaxValue) {
+                    M.FreeMemory(stub);
+                    Log("衣装保护跳板超出相对跳转范围，改用稳定重启。 / Mantle guard trampoline out of range; using stable restart.", "WARN");
+                    return false;
+                }
+                byte[] code = [
+                    0x48, 0x85, 0xF6,       // test rsi, rsi
+                    0x75, 0x01,             // jne +1
+                    0xC3,                   // ret
+                    0x40, 0x53,             // push rbx
+                    0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40
+                    0xE9, 0, 0, 0, 0        // jmp resume
+                ];
+                Buffer.BlockCopy(BitConverter.GetBytes((int)relBack), 0, code, 13, 4);
+                M.WriteExecutable(stub, code);
+                byte[] patch = [0xE9, 0, 0, 0, 0, 0x90];
+                Buffer.BlockCopy(BitConverter.GetBytes((int)relToStub), 0, patch, 1, 4);
+                M.WriteCode(target, patch);
+                mantleGuardStub = stub;
+                mantleGuardPatch = patch;
+                Log("已启用任务重置衣装空指针保护。");
+                return true;
+            } catch {
+                M.FreeMemory(stub);
+                throw;
+            }
+        } catch (Exception e) when (e is IOException or Win32Exception) {
+            Log($"衣装空指针保护未能安装，改用稳定重启：{e.Message}", "WARN");
+            return false;
+        }
+    }
+
+    private async Task RestoreMantleGuardAsync()
+    {
+        long stub = mantleGuardStub;
+        byte[]? patch = mantleGuardPatch;
+        mantleGuardStub = 0;
+        mantleGuardPatch = null;
+        if (stub == 0) return;
+        try {
+            if (memory?.IsAlive == true && patch != null) {
+                long target = G(MantleGuardOffset);
+                if (M.Read(target, MantleGuardOriginal.Length).SequenceEqual(patch))
+                    M.WriteCode(target, MantleGuardOriginal);
+                await Task.Delay(50);
+                M.FreeMemory(stub);
+            }
+        } catch (Exception e) when (e is IOException or Win32Exception) {
+            Log($"衣装空指针保护恢复失败：{e.Message}", "WARN");
+        }
+    }
+
+    private IDisposable SuppressBaseLoad()
+    {
+        RestoreCodeChanges(temporaryCodeChanges.Where(c => BaseLoadCalls.Any(b => G(b.Offset) == c.Address)).ToArray());
+        foreach (var (offset, original) in BaseLoadCalls) {
+            if (!M.Read(G(offset), original.Length).SequenceEqual(original))
+                throw new InvalidOperationException($"据点载入入口 0x{offset:X} 状态异常，已中止跳过据点载入。 / Base-load call site mismatch.");
+        }
+        var applied = new List<(long Address, byte[] Original, byte[] Replacement)>();
+        try {
+            foreach (var (offset, original) in BaseLoadCalls) {
+                long address = G(offset);
+                var entry = (address, original, Nop5);
+                applied.Add(entry);
+                temporaryCodeChanges.Add(entry);
+                M.WriteCode(address, Nop5);
+            }
+        } catch {
+            RestoreCodeChanges(applied);
+            throw;
+        }
+        return new RestoreScope(() => RestoreCodeChanges(applied));
+    }
+
+    private IDisposable ChangeQuickResetParam()
+    {
+        long address = G(QuickResetParamOffset);
+        var original = BitConverter.GetBytes(4);
+        var replacement = BitConverter.GetBytes(5);
+        var applied = new List<(long Address, byte[] Original, byte[] Replacement)>();
+        try {
+            byte[] current = M.Read(address, 4);
+            if (current.SequenceEqual(original)) {
+                var entry = (address, original, replacement);
+                applied.Add(entry);
+                temporaryCodeChanges.Add(entry);
+                M.WriteCode(address, replacement);
+            }
+        } catch (Exception e) when (e is IOException or Win32Exception) {
+            RestoreCodeChanges(applied);
+            Log($"快速重置参数未能应用，将按原流程继续：{e.Message}", "WARN");
+        }
+        return new RestoreScope(() => RestoreCodeChanges(applied));
+    }
+
+    private void RestoreCodeChanges(IEnumerable<(long Address, byte[] Original, byte[] Replacement)> changes)
+    {
+        foreach (var change in changes.Reverse().ToArray()) {
+            try {
+                if (memory?.IsAlive == true && M.Read(change.Address, change.Replacement.Length).SequenceEqual(change.Replacement))
+                    M.WriteCode(change.Address, change.Original);
+                temporaryCodeChanges.Remove(change);
+            } catch (Exception e) when (e is IOException or Win32Exception) {
+                Log($"代码入口 0x{change.Address:X} 恢复失败，将在退出时重试：{e.Message}", "WARN");
+            }
+        }
+    }
+
     private IDisposable ChangeFade()
     {
         var changes = new List<(long Address, byte[] Original, byte[] Replacement)>();
@@ -608,12 +795,19 @@ public sealed partial class GameEngine : IDisposable
     {
         lifetime.Cancel(); await operation.WaitAsync();
         try {
+            RestoreCodeChanges(temporaryCodeChanges.ToArray());
+            temporaryCodeChanges.Clear();
+            await RestoreMantleGuardAsync();
             RestoreFadeChanges(temporaryChanges.ToArray());
             temporaryChanges.Clear(); memory?.Dispose(); memory = null;
         } finally { operation.Release(); }
     }
     public void Dispose() { memory?.Dispose(); lifetime.Dispose(); operation.Dispose(); }
-    private sealed class RestoreScope(Action restore) : IDisposable { public void Dispose() => restore(); }
+    private sealed class RestoreScope(Action restore) : IDisposable
+    {
+        private int disposed;
+        public void Dispose() { if (Interlocked.Exchange(ref disposed, 1) == 0) restore(); }
+    }
 }
 
 internal sealed class MemoryBatch(ProcessMemory memory)
@@ -621,6 +815,7 @@ internal sealed class MemoryBatch(ProcessMemory memory)
     private readonly List<(long Address, byte[] Value, byte[] Original)> writes = [];
     public void Add(long address, byte[] value) => writes.Add((address, value, memory.Read(address, value.Length)));
     public void Int32(long address, int value) => Add(address, BitConverter.GetBytes(value));
+    public void Int64(long address, long value) => Add(address, BitConverter.GetBytes(value));
     public void Float(long address, float value) => Add(address, BitConverter.GetBytes(value));
     public void Pointer(long address, long value) => Add(address, BitConverter.GetBytes(value));
     public void Byte(long address, byte value) => Add(address, [value]);
